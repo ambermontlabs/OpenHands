@@ -324,11 +324,15 @@ class AppConversationServiceBase(AppConversationService, ABC):
 
         # Create the projects directory if it does not exist yet
         parent = Path(workspace.working_dir).parent
-        result = await workspace.execute_command(
-            f'mkdir -p {workspace.working_dir}', parent
-        )
-        if result.exit_code:
-            _logger.warning(f'mkdir failed: {result.stderr}')
+        try:
+            result = await workspace.execute_command(
+                f'mkdir -p {workspace.working_dir}', parent
+            )
+            if result.exit_code:
+                _logger.warning(f'mkdir failed: {result.stderr}')
+        except Exception as e:
+            _logger.error(f'Failed to create directory: {e}')
+            raise
 
         # Configure git user settings from user preferences
         await self._configure_git_user_settings(workspace)
@@ -340,9 +344,13 @@ class AppConversationServiceBase(AppConversationService, ABC):
                     'git init && git config --global '
                     f'--add safe.directory {workspace.working_dir}'
                 )
-                result = await workspace.execute_command(cmd, workspace.working_dir)
-                if result.exit_code:
-                    _logger.warning(f'Git init failed: {result.stderr}')
+                try:
+                    result = await workspace.execute_command(cmd, workspace.working_dir)
+                    if result.exit_code:
+                        _logger.warning(f'Git init failed: {result.stderr}')
+                except Exception as e:
+                    _logger.error(f'Git init operation failed: {e}')
+                    raise
             else:
                 _logger.info('Not initializing a new git repository.')
             return
@@ -359,11 +367,15 @@ class AppConversationServiceBase(AppConversationService, ABC):
 
         # Clone the repo - this is the slow part!
         clone_command = f'git clone {quoted_remote_repo_url} {quoted_dir_name}'
-        result = await workspace.execute_command(
-            clone_command, workspace.working_dir, 120
-        )
-        if result.exit_code:
-            _logger.warning(f'Git clone failed: {result.stderr}')
+        try:
+            result = await workspace.execute_command(
+                clone_command, workspace.working_dir, 120
+            )
+            if result.exit_code:
+                _logger.warning(f'Git clone failed: {result.stderr}')
+        except Exception as e:
+            _logger.error(f'Git clone operation failed: {e}')
+            raise
 
         # Checkout the appropriate branch
         if request.selected_branch:
@@ -377,9 +389,13 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 f'git checkout -b {shlex.quote(openhands_workspace_branch)}'
             )
         git_dir = Path(workspace.working_dir) / dir_name
-        result = await workspace.execute_command(checkout_command, git_dir)
-        if result.exit_code:
-            _logger.warning(f'Git checkout failed: {result.stderr}')
+        try:
+            result = await workspace.execute_command(checkout_command, git_dir)
+            if result.exit_code:
+                _logger.warning(f'Git checkout failed: {result.stderr}')
+        except Exception as e:
+            _logger.error(f'Git checkout operation failed: {e}')
+            raise
 
     async def maybe_run_setup_script(
         self,
@@ -394,11 +410,14 @@ class AppConversationServiceBase(AppConversationService, ABC):
         """
         setup_script = project_dir + '/.openhands/setup.sh'
 
-        await workspace.execute_command(
-            f'chmod +x {setup_script} && source {setup_script}',
-            cwd=project_dir,
-            timeout=600,
-        )
+        try:
+            await workspace.execute_command(
+                f'chmod +x {setup_script} && source {setup_script}',
+                cwd=project_dir,
+                timeout=600,
+            )
+        except Exception as e:
+            _logger.warning(f'Failed to run setup script: {e}')
 
     async def maybe_setup_git_hooks(
         self,
@@ -412,8 +431,12 @@ class AppConversationServiceBase(AppConversationService, ABC):
             project_dir: Project root directory (repo root when a repo is selected).
         """
         command = 'mkdir -p .git/hooks && chmod +x .openhands/pre-commit.sh'
-        result = await workspace.execute_command(command, project_dir)
-        if result.exit_code:
+        try:
+            result = await workspace.execute_command(command, project_dir)
+            if result.exit_code:
+                return
+        except Exception as e:
+            _logger.error(f'Failed to create .git/hooks directory: {e}')
             return
 
         # Check if there's an existing pre-commit hook
@@ -428,11 +451,15 @@ class AppConversationServiceBase(AppConversationService, ABC):
                         f'mv {PRE_COMMIT_HOOK} {PRE_COMMIT_LOCAL} &&'
                         f'chmod +x {PRE_COMMIT_LOCAL}'
                     )
-                    result = await workspace.execute_command(command, project_dir)
-                    if result.exit_code != 0:
-                        _logger.error(
-                            f'Failed to preserve existing pre-commit hook: {result.stderr}',
-                        )
+                    try:
+                        result = await workspace.execute_command(command, project_dir)
+                        if result.exit_code != 0:
+                            _logger.error(
+                                f'Failed to preserve existing pre-commit hook: {result.stderr}',
+                            )
+                            return
+                    except Exception as e:
+                        _logger.error(f'Failed to preserve pre-commit hook: {e}')
                         return
 
         # write the pre-commit hook
@@ -442,9 +469,13 @@ class AppConversationServiceBase(AppConversationService, ABC):
         )
 
         # Make the pre-commit hook executable
-        result = await workspace.execute_command(f'chmod +x {PRE_COMMIT_HOOK}')
-        if result.exit_code:
-            _logger.error(f'Failed to make pre-commit hook executable: {result.stderr}')
+        try:
+            result = await workspace.execute_command(f'chmod +x {PRE_COMMIT_HOOK}')
+            if result.exit_code:
+                _logger.error(f'Failed to make pre-commit hook executable: {result.stderr}')
+                return
+        except Exception as e:
+            _logger.error(f'Failed to make pre-commit hook executable: {e}')
             return
 
         _logger.info('Git pre-commit hook installed successfully')
