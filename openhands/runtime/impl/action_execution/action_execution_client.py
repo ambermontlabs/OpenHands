@@ -497,4 +497,5 @@ class ActionExecutionClient(Runtime):
         if self._runtime_closed:
             return
         self._runtime_closed = True
+        super().close()
         self.session.close()

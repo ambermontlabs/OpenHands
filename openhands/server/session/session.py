@@ -108,7 +108,7 @@ class WebSession:
             EventStreamSubscriber.SERVER, self.on_event, self.sid
         )
         self.config = config
-        self.loop = asyncio.get_event_loop()
+        self.loop = asyncio.get_running_loop()
         self.user_id = user_id
 
         self._publish_queue: asyncio.Queue = asyncio.Queue()

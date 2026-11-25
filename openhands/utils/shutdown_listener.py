@@ -16,6 +16,7 @@ from openhands.core.logger import openhands_logger as logger
 
 _should_exit = None
 _shutdown_listeners: dict[UUID, Callable] = {}
+_should_exit_lock = threading.Lock()
 
 
 def _register_signal_handler(sig: signal.Signals) -> None:
@@ -24,14 +25,15 @@ def _register_signal_handler(sig: signal.Signals) -> None:
     def handler(sig_: int, frame: FrameType | None) -> None:
         logger.debug(f'shutdown_signal:{sig_}')
         global _should_exit
-        if not _should_exit:
-            _should_exit = True
-            listeners = list(_shutdown_listeners.values())
-            for callable in listeners:
-                try:
-                    callable()
-                except Exception:
-                    logger.exception('Error calling shutdown listener')
+        with _should_exit_lock:
+            if not _should_exit:
+                _should_exit = True
+                listeners = list(_shutdown_listeners.values())
+                for callable in listeners:
+                    try:
+                        callable()
+                    except Exception:
+                        logger.exception('Error calling shutdown listener')
             if original_handler:
                 original_handler(sig_, frame)  # type: ignore[unreachable]
 
@@ -57,12 +59,14 @@ def _register_signal_handlers() -> None:
 
 def should_exit() -> bool:
     _register_signal_handlers()
-    return bool(_should_exit)
+    with _should_exit_lock:
+        return bool(_should_exit)
 
 
 def should_continue() -> bool:
     _register_signal_handlers()
-    return not _should_exit
+    with _should_exit_lock:
+        return not bool(_should_exit)
 
 
 def sleep_if_should_continue(timeout: float) -> None:

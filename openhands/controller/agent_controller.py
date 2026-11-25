@@ -451,6 +451,45 @@ class AgentController:
             return True
         return False
 
+    def _run_async_in_running_loop(self, coroutine):
+        """Run an async coroutine in the existing running event loop.
+
+        Used when called from a background thread (e.g., EventStream's queue loop).
+        Falls back to run_until_complete only if no loop is currently running,
+        which handles sync call contexts.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop is not None and not loop.is_running():
+            return loop.run_until_complete(coroutine)
+
+        if loop is None:
+            # No running loop at all - safe to use run_until_complete
+            policy = asyncio.new_event_loop()
+            try:
+                return policy.run_until_complete(coroutine)
+            finally:
+                policy.close()
+
+        # A loop IS running in this thread - use run_coroutine_threadsafe
+        # which dispatches the coroutine to that loop from this thread
+        try:
+            import concurrent.futures
+
+            fut = asyncio.run_coroutine_threadsafe(coroutine, loop)
+            return fut.result()
+        except concurrent.futures.CancelledError:
+            logger.warning("Coroutine cancelled while running in running loop")
+            return None
+        except Exception as exc:
+            logger.error(
+                f"Exception while running async coroutine from background thread: {exc}"
+            )
+            raise
+
     def on_event(self, event: Event) -> None:
         """Callback from the event stream. Notifies the controller of incoming events.
 
@@ -473,9 +512,7 @@ class AgentController:
                 in self.delegate.state.last_error
             ):
                 # Forward the event to delegate and skip parent processing
-                asyncio.get_event_loop().run_until_complete(
-                    self.delegate._on_event(event)
-                )
+                self._run_async_in_running_loop(self.delegate._on_event(event))
                 return
             else:
                 # delegate is done or errored, so end it
@@ -483,7 +520,7 @@ class AgentController:
                 return
 
         # continue parent processing only if there's no active delegate
-        asyncio.get_event_loop().run_until_complete(self._on_event(event))
+        self._run_async_in_running_loop(self._on_event(event))
 
     async def _on_event(self, event: Event) -> None:
         if hasattr(event, 'hidden') and event.hidden:
@@ -557,15 +594,23 @@ class AgentController:
         )
 
         # this happens for runnable actions and microagent actions
-        if self._pending_action and self._pending_action.id == observation.cause:
-            if self.state.agent_state == AgentState.AWAITING_USER_CONFIRMATION:
-                return
+        # Use a snapshot to avoid race conditions where _pending_action changes
+        # between the check and the clear (e.g., if a new step sets a different
+        # pending action while this observation's cause matched the old one).
+        pending = self._pending_action
+        if pending is not None and pending.id == observation.cause:
+            # Snapshot state before any mutations
+            current_state = self.state.agent_state
 
+            # Clear pending action atomically (within same coroutine, no true concurrency)
             self._pending_action = None
 
-            if self.state.agent_state == AgentState.USER_CONFIRMED:
+            if current_state == AgentState.AWAITING_USER_CONFIRMATION:
+                return
+
+            if current_state == AgentState.USER_CONFIRMED:
                 await self.set_agent_state_to(AgentState.RUNNING)
-            if self.state.agent_state == AgentState.USER_REJECTED:
+            if current_state == AgentState.USER_REJECTED:
                 await self.set_agent_state_to(AgentState.AWAITING_USER_INPUT)
             return
 
@@ -813,7 +858,7 @@ class AgentController:
         logger.info(f'Local metrics for delegate: {delegate_metrics}')
 
         # close the delegate controller before adding new events
-        asyncio.get_event_loop().run_until_complete(self.delegate.close())
+        self._run_async_in_running_loop(self.delegate.close())
 
         if delegate_state in (AgentState.FINISHED, AgentState.REJECTED):
             # retrieve delegate result
@@ -1019,7 +1064,10 @@ class AgentController:
                     action.confirmation_state = (  # type: ignore[union-attr]
                         ActionConfirmationStatus.AWAITING_CONFIRMATION
                     )
-            self._pending_action = action
+            # Set pending action only for runnable (non-Null) actions.
+            # NullActions have no effect and shouldn't block the pending-action mechanism.
+            if not isinstance(action, NullAction):
+                self._pending_action = action
 
         if not isinstance(action, NullAction):
             if (
