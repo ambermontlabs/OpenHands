@@ -16,7 +16,7 @@ from typing import Any, Callable, cast
 import httpx
 
 from openhands.core.config import LLMConfig
-from openhands.llm.metrics import Metrics
+from openhands.llm.metrics import Metrics, _resolve_model_context_window
 from openhands.llm.model_features import get_features
 
 with warnings.catch_warnings():
@@ -673,11 +673,35 @@ class LLM(RetryMixin, DebugMixin):
             if cache_write_tokens:
                 stats += 'Input tokens (cache write): ' + str(cache_write_tokens) + '\n'
 
-            # Get context window from model info
+            # Get context window from model info or fall back to model-specific defaults
             context_window = 0
             if self.model_info and 'max_input_tokens' in self.model_info:
                 context_window = self.model_info['max_input_tokens']
-                logger.debug(f'Using context window: {context_window}')
+                logger.debug(f'Using context window from model_info: {context_window}')
+            elif context_window == 0:
+                # Fall back to model-specific defaults when model_info doesn't provide max_input_tokens
+                resolved = _resolve_model_context_window(self.config.model)
+                if resolved:
+                    context_window = resolved
+                    logger.info(
+                        f'No context window in model_info for model '
+                        f'"{self.config.model}". Using resolved default: {resolved} tokens'
+                    )
+                else:
+                    logger.warning(
+                        f'Could not resolve context window for model '
+                        f'"{self.config.model}". Defaulting to 0 - metrics UI will show unknown state.'
+                    )
+
+            # Validate context_window against prompt + completion token count
+            if context_window > 0:
+                total_tokens = prompt_tokens + completion_tokens
+                if total_tokens > context_window * 2:
+                    logger.warning(
+                        f'Token count ({total_tokens}) appears unusually high relative '
+                        f'to context window ({context_window}). This may indicate incorrect '
+                        f'context_window configuration for model "{self.config.model}".'
+                    )
 
             # Record in metrics
             # We'll treat cache_hit_tokens as "cache read" and cache_write_tokens as "cache write"
