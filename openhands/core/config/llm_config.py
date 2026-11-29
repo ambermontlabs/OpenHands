@@ -59,6 +59,8 @@ class LLMConfig(BaseModel):
         retry_min_wait: The minimum time to wait between retries, in seconds. This is exponential backoff minimum. For models with very low limits, this can be set to 15-20.
         retry_max_wait: The maximum time to wait between retries, in seconds. This is exponential backoff maximum.
         timeout: The timeout for the API.
+        max_concurrent: Bounding limit on concurrent LLM API calls (default 5). Acts as a semaphore to prevent cache eviction caused by too many active prompts.
+        concurrency_timeout: Per-request timeout override for queued requests. If a request waits longer than this in the queue, it raises TimeoutError instead of retrying. Set to None for unlimited queue wait.
         max_message_chars: The approximate max number of characters in the content of an event included in the prompt to the LLM. Larger observations are truncated.
         temperature: The temperature for the API.
         top_p: The top p for the API.
@@ -101,6 +103,17 @@ class LLMConfig(BaseModel):
     retry_min_wait: int = Field(default=8)
     retry_max_wait: int = Field(default=64)
     timeout: int | None = Field(default=None)
+    # Concurrency control to prevent cache thrashing when multiple
+    # conversations compete for the same LLM provider.
+    # - max_concurrent: Bounding limit on concurrent LLM API calls
+    #   (default 5, must be >= 1). Acts as a semaphore to prevent
+    #   cache eviction caused by too many active prompts.
+    # - concurrency_timeout: Per-request timeout override for queued
+    #   requests. If a request waits longer than this in the queue,
+    #   it raises TimeoutError instead of retrying. Set to None for
+    #   unlimited queue wait.
+    max_concurrent: int = Field(default=5)
+    concurrency_timeout: int | None = Field(default=None)
     max_message_chars: int = Field(
         default=30_000
     )  # maximum number of characters in an observation's content when sent to the llm

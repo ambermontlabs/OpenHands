@@ -16,6 +16,7 @@ from openhands.core.logger import openhands_logger as logger
 from openhands.llm.llm import (
     LLM,
     LLM_RETRY_EXCEPTIONS,
+    _get_llm_limiter,
 )
 from openhands.llm.model_features import get_features
 from openhands.utils.shutdown_listener import should_continue
@@ -100,8 +101,21 @@ class AsyncLLM(LLM):
             stop_check_task = asyncio.create_task(check_stopped())
 
             try:
-                # Directly call and await litellm_acompletion
-                resp = await async_completion_unwrapped(*args, **kwargs)
+                # Directly call and await litellm_acompletion through the limiter
+                # when concurrency control is configured
+                _limiter_configured = (
+                    hasattr(self.config, 'max_concurrent')
+                    and self.config.max_concurrent is not None
+                    and self.config.max_concurrent > 0
+                )
+                _service_id = self.service_id
+
+                if _limiter_configured:
+                    limiter = _get_llm_limiter()
+                    async with limiter.acquire(service_id=_service_id):
+                        resp = await async_completion_unwrapped(*args, **kwargs)
+                else:
+                    resp = await async_completion_unwrapped(*args, **kwargs)
 
                 message_back = resp['choices'][0]['message']['content']
                 self.log_response(message_back)

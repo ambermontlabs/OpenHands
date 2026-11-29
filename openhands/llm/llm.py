@@ -60,6 +60,19 @@ LLM_RETRY_EXCEPTIONS: tuple[type[Exception], ...] = (
     LLMNoResponseError,
 )
 
+# Lazily import the concurrency limiter to avoid circular imports
+_llm_limiter = None
+
+
+def _get_llm_limiter():
+    """Get the LLMLimiter singleton, importing lazily."""
+    global _llm_limiter
+    if _llm_limiter is None:
+        from openhands.llm.concurrency import LLMLimiter
+
+        _llm_limiter = LLMLimiter.get_instance()
+    return _llm_limiter
+
 
 class LLM(RetryMixin, DebugMixin):
     """The LLM class represents a Language Model instance.
@@ -235,6 +248,14 @@ class LLM(RetryMixin, DebugMixin):
 
         self._completion_unwrapped = self._completion
 
+        # Determine whether concurrency limiting is enabled for this LLM instance
+        _limiter_configured = (
+            hasattr(self.config, 'max_concurrent')
+            and self.config.max_concurrent is not None
+            and self.config.max_concurrent > 0
+        )
+        _service_id = self.service_id
+
         @self.retry_decorator(
             num_retries=self.config.num_retries,
             retry_exceptions=LLM_RETRY_EXCEPTIONS,
@@ -352,7 +373,14 @@ class LLM(RetryMixin, DebugMixin):
                     message=r'.*content=.*upload.*',
                     category=DeprecationWarning,
                 )
-                resp: ModelResponse = self._completion_unwrapped(*args, **kwargs)
+
+                # Apply concurrency limiting to prevent cache thrashing
+                if _limiter_configured:
+                    limiter = _get_llm_limiter()
+                    with limiter.acquire_sync(service_id=_service_id):
+                        resp: ModelResponse = self._completion_unwrapped(*args, **kwargs)
+                else:
+                    resp: ModelResponse = self._completion_unwrapped(*args, **kwargs)
 
             # Calculate and record latency
             latency = time.time() - start_time
