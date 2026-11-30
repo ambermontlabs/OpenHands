@@ -781,10 +781,18 @@ async def test_clone_or_init_git_repo_quotes_selected_branch_before_checkout(
         selected_branch='feature>tmp',
     )
 
+    # Bind the new async _ensure_branch_is_checked_out method
+    from types import MethodType
+
+    service._ensure_branch_is_checked_out = MethodType(
+        AppConversationServiceBase._ensure_branch_is_checked_out, service
+    )
+
     await service.clone_or_init_git_repo(task, mock_workspace)
 
+    # The checkout command should be force-checked out with shlex quoting
     mock_workspace.execute_command.assert_any_call(
-        "git checkout 'feature>tmp'",
+        "git checkout -f 'feature>tmp'",
         Path(mock_workspace.working_dir) / 'repo',
     )
 
@@ -946,6 +954,217 @@ async def test_configure_git_user_settings_special_characters_in_name(mock_works
     mock_workspace.execute_command.assert_any_call(
         'git config --global user.name "Test O\'Brien"', '/workspace/project'
     )
+
+
+# ============================================================================
+# Tests for branch isolation - the core fix for per-conversation branch state
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_ensure_branch_is_checked_out_with_selected_branch(mock_workspace):
+    """Test that _ensure_branch_is_checked_out force-checkouts a selected branch.
+
+    This is the core fix: when a conversation has a selected_branch, it MUST
+    force-checkout that branch to ensure independent branch state per conversation,
+    even if another conversation previously modified the working directory.
+    """
+    with patch.object(AppConversationServiceBase, '__abstractmethods__', set()):
+        service = AppConversationServiceBase(
+            init_git_in_empty_workspace=True, user_context=Mock()
+        )
+
+        from openhands.app_server.app_conversation.app_conversation_models import (
+            AppConversationStartRequest,
+        )
+
+        request = Mock(spec=AppConversationStartRequest)
+        request.selected_repository = 'owner/repo'
+        request.selected_branch = 'feature/test'
+
+        await service._ensure_branch_is_checked_out(
+            mock_workspace, 'repo', request
+        )
+
+    # Verify force checkout was called with the correct branch
+    mock_workspace.execute_command.assert_called_once()
+    call_args = mock_workspace.execute_command.call_args[0]
+    assert call_args[0].startswith("git checkout -f")
+    assert "feature/test" in call_args[0]
+
+
+@pytest.mark.asyncio
+async def test_ensure_branch_is_checked_out_without_selected_branch_creates_random(
+    mock_workspace,
+):
+    """Test that conversations without a selected_branch get a unique random branch.
+
+    When no branch is specified, the workspace should create an isolated
+    openhands-workspace-{random} branch to prevent conflicts between
+    conversations that don't have explicit branch selection.
+    """
+    with patch.object(AppConversationServiceBase, '__abstractmethods__', set()):
+        service = AppConversationServiceBase(
+            init_git_in_empty_workspace=True, user_context=Mock()
+        )
+
+        from openhands.app_server.app_conversation.app_conversation_models import (
+            AppConversationStartRequest,
+        )
+
+        request = Mock(spec=AppConversationStartRequest)
+        request.selected_repository = 'owner/repo'
+        request.selected_branch = None
+
+        await service._ensure_branch_is_checked_out(
+            mock_workspace, 'repo', request
+        )
+
+    # Verify a random branch was created (should contain 'openhands-workspace-')
+    call_args = mock_workspace.execute_command.call_args[0]
+    cmd = call_args[0]
+    assert cmd.startswith("git checkout -b openhands-workspace-")
+
+
+@pytest.mark.asyncio
+async def test_ensure_branch_is_checked_out_force_checkout_fallback_creates_branch(
+    mock_workspace,
+):
+    """Test that force checkout fallback creates the branch when it doesn't exist.
+
+    If 'git checkout -f' fails because the branch doesn't exist in the repo,
+    the method should fall back to creating it with 'git checkout -b'. This ensures
+    conversations can work with branches that haven't been pushed yet.
+    """
+    with patch.object(AppConversationServiceBase, '__abstractmethods__', set()):
+        # Make the first force checkout fail (simulating branch doesn't exist)
+        mock_workspace.execute_command = AsyncMock(
+            side_effect=[
+                MockCommandResult(exit_code=1, stderr="fatal: 'feature/new' not found"),
+                MockCommandResult(),  # Fallback creation succeeds
+            ]
+        )
+
+        service = AppConversationServiceBase(
+            init_git_in_empty_workspace=True, user_context=Mock()
+        )
+
+        from openhands.app_server.app_conversation.app_conversation_models import (
+            AppConversationStartRequest,
+        )
+
+        request = Mock(spec=AppConversationStartRequest)
+        request.selected_repository = 'owner/repo'
+        request.selected_branch = 'feature/new'
+
+        await service._ensure_branch_is_checked_out(
+            mock_workspace, 'repo', request
+        )
+
+    # Verify both calls were made: force checkout then fallback creation
+    assert mock_workspace.execute_command.call_count == 2
+    first_call = mock_workspace.execute_command.call_args_list[0][0][0]
+    second_call = mock_workspace.execute_command.call_args_list[1][0][0]
+
+    assert 'checkout -f' in first_call
+    assert 'checkout -b' in second_call
+
+
+@pytest.mark.asyncio
+async def test_clone_or_init_git_repo_no_repository_initializes_empty():
+    """Test that conversations without a selected_repository still initialize git.
+
+    When no repository is specified but init_git_in_empty_workspace is True,
+    the workspace should still create a local git repo so the conversation
+    can work on files independently.
+    """
+    mock_workspace = MockWorkspace(working_dir='/workspace/project')
+    user_info = MockUserInfo()
+    service, _ = _create_service_with_mock_user_context(user_info)
+
+    task = Mock()
+    task.request = Mock(selected_repository=None, selected_branch=None)
+
+    # Bind the actual clone_or_init_git_repo method
+    from types import MethodType
+
+    service.clone_or_init_git_repo = MethodType(
+        AppConversationServiceBase.clone_or_init_git_repo, service
+    )
+
+    await service.clone_or_init_git_repo(task, mock_workspace)
+
+    # Verify git init was called
+    init_call_found = False
+    for call in mock_workspace.execute_command.call_args_list:
+        if 'git init' in call[0][0]:
+            init_call_found = True
+            break
+    assert init_call_found is True
+
+
+@pytest.mark.asyncio
+async def test_clone_or_init_git_repo_multiple_conversations_independent(
+    mock_workspace,
+):
+    """Test that multiple conversations cloning the same repo get independent checkout.
+
+    This verifies the core bug fix: when two conversations in the same sandbox
+    select different branches, each should independently have its branch checked out.
+    The last conversation to start will have its branch as HEAD, but each
+    conversation's workspace is prepared with the correct branch state.
+    """
+    user_info = MockUserInfo()
+    service, mock_user_context = _create_service_with_mock_user_context(user_info)
+    mock_user_context.get_authenticated_git_url = AsyncMock(
+        return_value='https://github.com/owner/repo.git'
+    )
+
+    # Bind all necessary methods
+    for method_name in (
+        'clone_or_init_git_repo',
+        '_ensure_branch_is_checked_out',
+    ):
+        real_method = getattr(AppConversationServiceBase, method_name)
+        setattr(service, method_name, MethodType(real_method, service))
+
+    from openhands.app_server.app_conversation.app_conversation_models import (
+        AppConversationStartRequest,
+    )
+
+    # Simulate two conversations starting with different branches
+    task1 = Mock()
+    task1.request = Mock(
+        spec=AppConversationStartRequest,
+        selected_repository='owner/repo',
+        selected_branch='feature/a',
+    )
+
+    task2 = Mock()
+    task2.request = Mock(
+        spec=AppConversationStartRequest,
+        selected_repository='owner/repo',
+        selected_branch='feature/b',
+    )
+
+    # Both conversations clone and checkout their branches
+    await service.clone_or_init_git_repo(task1, mock_workspace)
+    await service.clone_or_init_git_repo(task2, mock_workspace)
+
+    # Verify each conversation had its branch checked out
+    calls = mock_workspace.execute_command.call_args_list
+
+    # Find the checkout commands for each conversation
+    checkout_branches = []
+    for call in calls:
+        cmd = call[0][0]
+        if 'checkout -f' in cmd or ('checkout -b' in cmd and '-f' not in cmd):
+            if 'feature/a' in cmd or 'feature/b' in cmd:
+                checkout_branches.append(cmd)
+
+    # Both branches should have been checked out independently
+    assert any('feature/a' in cmd for cmd in checkout_branches)
+    assert any('feature/b' in cmd for cmd in checkout_branches)
 
 
 # =============================================================================
