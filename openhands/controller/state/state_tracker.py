@@ -176,9 +176,12 @@ class StateTracker:
             current_idx = 0
 
             for start_id, end_id in sorted(delegate_ranges):
-                # Add events before delegate range
+                # Add events before delegate range that we haven't added yet
+                # (events with id < start_id and index >= current_idx)
                 filtered_events.extend(
-                    event for event in events[current_idx:] if event.id < start_id
+                    events[i]
+                    for i in range(current_idx, len(events))
+                    if events[i].id < start_id
                 )
 
                 # Add delegate action and observation
@@ -186,7 +189,7 @@ class StateTracker:
                     event for event in events if event.id in (start_id, end_id)
                 )
 
-                # Update index to after delegate range
+                # Update index to first element AFTER the current delegate range's end_id
                 current_idx = next(
                     (i for i, e in enumerate(events) if e.id > end_id), len(events)
                 )

@@ -1,3 +1,8 @@
+from openhands.core.exceptions import (
+    AgentBudgetLimitExceededError,
+    AgentIterationLimitExceededError,
+)
+
 # IMPORTANT: LEGACY V0 CODE - Deprecated since version 1.0.0, scheduled for removal April 1, 2026
 # This file is part of the legacy (V0) implementation of OpenHands and will be removed soon as we complete the migration to V1.
 # OpenHands V1 uses the Software Agent SDK for the agentic core and runs a new application server. Please refer to:
@@ -63,9 +68,9 @@ class IterationControlFlag(ControlFlag[int]):
 
     def step(self):
         if self.reached_limit():
-            raise RuntimeError(
-                f'Agent reached maximum iteration. '
-                f'Current iteration: {self.current_value}, max iteration: {self.max_value}'
+            raise AgentIterationLimitExceededError(
+                current_value=self.current_value,
+                max_value=self.max_value,
             )
 
         # Increment the current value
@@ -94,9 +99,7 @@ class BudgetControlFlag(ControlFlag[float]):
         as the budget is updated externally.
         """
         if self.reached_limit():
-            current_str = f'{self.current_value:.2f}'
-            max_str = f'{self.max_value:.2f}'
-            raise RuntimeError(
-                f'Agent reached maximum budget for conversation.'
-                f'Current budget: {current_str}, max budget: {max_str}'
+            raise AgentBudgetLimitExceededError(
+                current_value=self.current_value,
+                max_value=self.max_value,
             )

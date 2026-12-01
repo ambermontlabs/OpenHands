@@ -197,17 +197,19 @@ class AgentSession:
                 )
 
             if not self._closed:
-                if initial_message:
-                    self.event_stream.add_event(initial_message, EventSource.USER)
-                    self.event_stream.add_event(
-                        ChangeAgentStateAction(AgentState.RUNNING),
-                        EventSource.ENVIRONMENT,
-                    )
-                else:
-                    self.event_stream.add_event(
-                        ChangeAgentStateAction(AgentState.AWAITING_USER_INPUT),
-                        EventSource.ENVIRONMENT,
-                    )
+                if self.controller is not None:
+                    # Only add events to event stream if controller was successfully created
+                    if initial_message:
+                        self.event_stream.add_event(initial_message, EventSource.USER)
+                        self.event_stream.add_event(
+                            ChangeAgentStateAction(AgentState.RUNNING),
+                            EventSource.ENVIRONMENT,
+                        )
+                    else:
+                        self.event_stream.add_event(
+                            ChangeAgentStateAction(AgentState.AWAITING_USER_INPUT),
+                            EventSource.ENVIRONMENT,
+                        )
             finished = True
         finally:
             self._starting = False

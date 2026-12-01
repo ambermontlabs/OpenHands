@@ -54,6 +54,58 @@ class AgentStuckInLoopError(AgentError):
 # ============================================
 
 
+class AgentLimitReachedError(AgentError):
+    """Base exception for when an agent reaches its configured limits."""
+
+    pass
+
+
+class AgentIterationLimitExceededError(AgentLimitReachedError):
+    """Exception raised when the agent exceeds the maximum iteration count.
+    
+    This is a structured exception that replaces string-based error detection,
+    making error handling more robust and locale-independent.
+    """
+
+    def __init__(
+        self,
+        message: str | None = None,
+        current_value: int = 0,
+        max_value: int = 0,
+    ) -> None:
+        if message is None:
+            message = (
+                f'Agent reached maximum iteration. '
+                f'Current iteration: {current_value}, max iteration: {max_value}'
+            )
+        super().__init__(message)
+        self.current_value = current_value
+        self.max_value = max_value
+
+
+class AgentBudgetLimitExceededError(AgentLimitReachedError):
+    """Exception raised when the agent exceeds the maximum budget.
+    
+    This is a structured exception that replaces string-based error detection,
+    making error handling more robust and locale-independent.
+    """
+
+    def __init__(
+        self,
+        message: str | None = None,
+        current_value: float = 0.0,
+        max_value: float = 0.0,
+    ) -> None:
+        if message is None:
+            message = (
+                f'Agent reached maximum budget for conversation. '
+                f'Current budget: {current_value:.2f}, max budget: {max_value:.2f}'
+            )
+        super().__init__(message)
+        self.current_value = current_value
+        self.max_value = max_value
+
+
 class TaskInvalidStateError(Exception):
     def __init__(self, state: str | None = None) -> None:
         if state is not None:

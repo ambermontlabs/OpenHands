@@ -39,6 +39,8 @@ from openhands.controller.state.state_tracker import StateTracker
 from openhands.controller.stuck import StuckDetector
 from openhands.core.config import AgentConfig, LLMConfig
 from openhands.core.exceptions import (
+    AgentBudgetLimitExceededError,
+    AgentIterationLimitExceededError,
     AgentStuckInLoopError,
     FunctionCallNotExistsError,
     FunctionCallValidationError,
@@ -170,6 +172,9 @@ class AgentController:
         self.headless_mode = headless_mode
         self.is_delegate = is_delegate
         self.conversation_stats = conversation_stats
+        # Track security analyzer failures to detect persistent issues
+        self._security_failure_count: int = 0
+        self._security_failure_threshold: int = 5
 
         # the event stream must be set before maybe subscribing to it
         self.event_stream = event_stream
@@ -239,9 +244,37 @@ class AgentController:
                         f'[Security Analyzer: {self.security_analyzer.__class__}] Override security risk for action {action}: {action.security_risk}'
                     )
             except Exception as e:
+                error_type = type(e).__name__
+                self._security_failure_count += 1
+                
                 logger.warning(
-                    f'Failed to analyze security risk for action {action}: {e}'
+                    f'Security analysis failed (attempt {self._security_failure_count}): '
+                    f'action={action}, error={e}'
                 )
+                
+                # Log a more detailed warning for security failures to aid debugging
+                if hasattr(e, '__traceback__'):
+                    import traceback
+                    logger.warning(
+                        f'Security analyzer error traceback: '
+                        f'{"".join(traceback.format_exception(type(e), e, e.__traceback__))}'
+                    )
+                
+                # Alert operator if security failures exceed threshold
+                if (
+                    self._security_failure_count >= self._security_failure_threshold
+                    and self.status_callback is not None
+                ):
+                    logger.error(
+                        f'CRITICAL: Security analyzer has failed {self._security_failure_count} times. '
+                        f'Security analysis may be non-functional.'
+                    )
+                    self.status_callback(
+                        'error',
+                        RuntimeStatus.ERROR,
+                        f'Security analysis failures exceeded threshold: {self._security_failure_count} failures'
+                    )
+                
                 if hasattr(action, 'security_risk'):
                     action.security_risk = ActionSecurityRisk.UNKNOWN
         else:
@@ -355,6 +388,14 @@ class AgentController:
             ):
                 runtime_status = RuntimeStatus.ERROR_LLM_CONTENT_POLICY_VIOLATION
                 self.state.last_error = runtime_status.value
+            elif isinstance(e, AgentIterationLimitExceededError):
+                # Structured exception for iteration limit - handle gracefully
+                runtime_status = RuntimeStatus.ERROR_AGENT_ITERATION_LIMIT_EXCEEDED
+                self.state.last_error = runtime_status.value
+            elif isinstance(e, AgentBudgetLimitExceededError):
+                # Structured exception for budget limit - handle gracefully
+                runtime_status = RuntimeStatus.ERROR_AGENT_BUDGET_LIMIT_EXCEEDED
+                self.state.last_error = runtime_status.value
             elif isinstance(e, RateLimitError):
                 # Check if this is the final retry attempt
                 if (
@@ -401,13 +442,15 @@ class AgentController:
                 or isinstance(e, RateLimitError)
                 or isinstance(e, ContentPolicyViolationError)
                 or isinstance(e, LLMContextWindowExceedError)
+                or isinstance(e, AgentIterationLimitExceededError)
+                or isinstance(e, AgentBudgetLimitExceededError)
             ):
                 reported = e
             else:
-                self.log(
-                    'warning',
-                    f'Unknown exception type while running the agent: {type(e).__name__}.',
-                )
+                # For unknown exception types, re-raise the original exception
+                # to ensure it's properly handled by _react_to_exception.
+                # This prevents silent failures and makes debugging possible.
+                reported = e
             await self._react_to_exception(reported)
 
     def should_step(self, event: Event) -> bool:
@@ -451,6 +494,45 @@ class AgentController:
             return True
         return False
 
+    def _run_async_in_running_loop(self, coroutine):
+        """Run an async coroutine in the existing running event loop.
+
+        Used when called from a background thread (e.g., EventStream's queue loop).
+        Falls back to run_until_complete only if no loop is currently running,
+        which handles sync call contexts.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop is not None and not loop.is_running():
+            return loop.run_until_complete(coroutine)
+
+        if loop is None:
+            # No running loop at all - safe to use run_until_complete
+            policy = asyncio.new_event_loop()
+            try:
+                return policy.run_until_complete(coroutine)
+            finally:
+                policy.close()
+
+        # A loop IS running in this thread - use run_coroutine_threadsafe
+        # which dispatches the coroutine to that loop from this thread
+        try:
+            import concurrent.futures
+
+            fut = asyncio.run_coroutine_threadsafe(coroutine, loop)
+            return fut.result()
+        except concurrent.futures.CancelledError:
+            logger.warning("Coroutine cancelled while running in running loop")
+            return None
+        except Exception as exc:
+            logger.error(
+                f"Exception while running async coroutine from background thread: {exc}"
+            )
+            raise
+
     def on_event(self, event: Event) -> None:
         """Callback from the event stream. Notifies the controller of incoming events.
 
@@ -460,6 +542,17 @@ class AgentController:
         # If we have a delegate that is not finished or errored, forward events to it
         if self.delegate is not None:
             delegate_state = self.delegate.get_agent_state()
+            
+            # Check for structured limit-exceeded exceptions instead of fragile string matching
+            delegate_last_error = self.delegate.state.last_error
+            is_delegate_limit_error = (
+                delegate_last_error
+                and (
+                    'AgentIterationLimitExceededError' in delegate_last_error
+                    or 'AgentBudgetLimitExceededError' in delegate_last_error
+                )
+            )
+            
             if (
                 delegate_state
                 not in (
@@ -467,15 +560,10 @@ class AgentController:
                     AgentState.ERROR,
                     AgentState.REJECTED,
                 )
-                or 'RuntimeError: Agent reached maximum iteration.'
-                in self.delegate.state.last_error
-                or 'RuntimeError:Agent reached maximum budget for conversation'
-                in self.delegate.state.last_error
+                or is_delegate_limit_error
             ):
                 # Forward the event to delegate and skip parent processing
-                asyncio.get_event_loop().run_until_complete(
-                    self.delegate._on_event(event)
-                )
+                self._run_async_in_running_loop(self.delegate._on_event(event))
                 return
             else:
                 # delegate is done or errored, so end it
@@ -483,7 +571,7 @@ class AgentController:
                 return
 
         # continue parent processing only if there's no active delegate
-        asyncio.get_event_loop().run_until_complete(self._on_event(event))
+        self._run_async_in_running_loop(self._on_event(event))
 
     async def _on_event(self, event: Event) -> None:
         if hasattr(event, 'hidden') and event.hidden:
@@ -557,15 +645,23 @@ class AgentController:
         )
 
         # this happens for runnable actions and microagent actions
-        if self._pending_action and self._pending_action.id == observation.cause:
-            if self.state.agent_state == AgentState.AWAITING_USER_CONFIRMATION:
-                return
+        # Use a snapshot to avoid race conditions where _pending_action changes
+        # between the check and the clear (e.g., if a new step sets a different
+        # pending action while this observation's cause matched the old one).
+        pending = self._pending_action
+        if pending is not None and pending.id == observation.cause:
+            # Snapshot state before any mutations
+            current_state = self.state.agent_state
 
+            # Clear pending action atomically (within same coroutine, no true concurrency)
             self._pending_action = None
 
-            if self.state.agent_state == AgentState.USER_CONFIRMED:
+            if current_state == AgentState.AWAITING_USER_CONFIRMATION:
+                return
+
+            if current_state == AgentState.USER_CONFIRMED:
                 await self.set_agent_state_to(AgentState.RUNNING)
-            if self.state.agent_state == AgentState.USER_REJECTED:
+            if current_state == AgentState.USER_REJECTED:
                 await self.set_agent_state_to(AgentState.AWAITING_USER_INPUT)
             return
 
@@ -813,7 +909,7 @@ class AgentController:
         logger.info(f'Local metrics for delegate: {delegate_metrics}')
 
         # close the delegate controller before adding new events
-        asyncio.get_event_loop().run_until_complete(self.delegate.close())
+        self._run_async_in_running_loop(self.delegate.close())
 
         if delegate_state in (AgentState.FINISHED, AgentState.REJECTED):
             # retrieve delegate result
@@ -1019,7 +1115,10 @@ class AgentController:
                     action.confirmation_state = (  # type: ignore[union-attr]
                         ActionConfirmationStatus.AWAITING_CONFIRMATION
                     )
-            self._pending_action = action
+            # Set pending action only for runnable (non-Null) actions.
+            # NullActions have no effect and shouldn't block the pending-action mechanism.
+            if not isinstance(action, NullAction):
+                self._pending_action = action
 
         if not isinstance(action, NullAction):
             if (

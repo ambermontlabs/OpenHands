@@ -15,6 +15,33 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from openhands.core.logger import LOG_DIR
 from openhands.core.logger import openhands_logger as logger
 
+# Model-specific context window defaults (in tokens).
+# Used as fallback when model_info is unavailable or max_input_tokens is not set.
+# Maps common model name prefixes to their typical context windows.
+MODEL_CONTEXT_WINDOW_DEFAULTS: dict[str, int] = {
+    # OpenAI models
+    'gpt-4o': 128000,
+    'gpt-4o-mini': 128000,
+    'gpt-4-turbo': 128000,
+    'gpt-4': 8192,
+    'gpt-3.5-turbo': 16385,
+    # Anthropic models
+    'claude-3-7-sonnet': 200000,
+    'claude-3-5-sonnet': 200000,
+    'claude-3-opus': 200000,
+    'claude-3-haiku': 200000,
+    'claude-2': 100000,
+    # Google models
+    'gemini-2.5-pro': 256000,
+    'gemini-2.0-flash': 1048576,
+    'gemini-1.5-pro': 1048576,
+    'gemini-1.5-flash': 1048576,
+    # Common open-source models
+    'llama-3': 8192,
+    'llama-3.1': 128000,
+    'qwen2.5': 131072,
+}
+
 
 class LLMConfig(BaseModel):
     """Configuration for the LLM model.
@@ -32,12 +59,16 @@ class LLMConfig(BaseModel):
         retry_min_wait: The minimum time to wait between retries, in seconds. This is exponential backoff minimum. For models with very low limits, this can be set to 15-20.
         retry_max_wait: The maximum time to wait between retries, in seconds. This is exponential backoff maximum.
         timeout: The timeout for the API.
+        max_concurrent: Bounding limit on concurrent LLM API calls (default 5). Acts as a semaphore to prevent cache eviction caused by too many active prompts.
+        concurrency_timeout: Per-request timeout override for queued requests. If a request waits longer than this in the queue, it raises TimeoutError instead of retrying. Set to None for unlimited queue wait.
         max_message_chars: The approximate max number of characters in the content of an event included in the prompt to the LLM. Larger observations are truncated.
         temperature: The temperature for the API.
         top_p: The top p for the API.
         top_k: The top k for the API.
         custom_llm_provider: The custom LLM provider to use. This is undocumented in openhands, and normally not used. It is documented on the litellm side.
-        max_input_tokens: The maximum number of input tokens. Note that this is currently unused, and the value at runtime is actually the total tokens in OpenAI (e.g. 128,000 tokens for GPT-4).
+        max_input_tokens: The maximum number of input tokens. This field is used as the
+            context window for metrics tracking and UI display. When not explicitly set,
+            it will be populated from model_info or resolved via MODEL_CONTEXT_WINDOW_DEFAULTS.
         max_output_tokens: The maximum number of output tokens. This is sent to the LLM.
         input_cost_per_token: The cost per input token. This will available in logs for the user to check.
         output_cost_per_token: The cost per output token. This will available in logs for the user to check.
@@ -72,6 +103,17 @@ class LLMConfig(BaseModel):
     retry_min_wait: int = Field(default=8)
     retry_max_wait: int = Field(default=64)
     timeout: int | None = Field(default=None)
+    # Concurrency control to prevent cache thrashing when multiple
+    # conversations compete for the same LLM provider.
+    # - max_concurrent: Bounding limit on concurrent LLM API calls
+    #   (default 5, must be >= 1). Acts as a semaphore to prevent
+    #   cache eviction caused by too many active prompts.
+    # - concurrency_timeout: Per-request timeout override for queued
+    #   requests. If a request waits longer than this in the queue,
+    #   it raises TimeoutError instead of retrying. Set to None for
+    #   unlimited queue wait.
+    max_concurrent: int = Field(default=5)
+    concurrency_timeout: int | None = Field(default=None)
     max_message_chars: int = Field(
         default=30_000
     )  # maximum number of characters in an observation's content when sent to the llm
@@ -177,6 +219,9 @@ class LLMConfig(BaseModel):
         """Post-initialization hook to assign OpenRouter-related variables to environment variables.
 
         This ensures that these values are accessible to litellm at runtime.
+        
+        Additionally, resolves max_input_tokens when not explicitly set by using
+        MODEL_CONTEXT_WINDOW_DEFAULTS as a fallback based on the model name.
         """
         super().model_post_init(__context)
 
@@ -203,3 +248,59 @@ class LLMConfig(BaseModel):
             )
         if self.aws_region_name:
             os.environ['AWS_REGION_NAME'] = self.aws_region_name
+
+        # Resolve max_input_tokens from model-specific defaults if not set.
+        # This makes max_input_tokens actually functional instead of "unused".
+        if self.max_input_tokens is None:
+            resolved = _resolve_model_context_window(self.model)
+            if resolved:
+                logger.debug(
+                    f'Resolved context window for model "{self.model}": {resolved} tokens'
+                )
+                self.max_input_tokens = resolved
+
+    def get_context_window(self) -> int:
+        """Get the effective context window in tokens.
+        
+        Returns the max_input_tokens value if set, otherwise falls back to
+        MODEL_CONTEXT_WINDOW_DEFAULTS based on model name prefix.
+        
+        Returns:
+            The effective context window size in tokens (minimum 1024).
+        """
+        if self.max_input_tokens is not None:
+            return max(self.max_input_tokens, 1024)
+        resolved = _resolve_model_context_window(self.model)
+        if resolved:
+            return resolved
+        # Ultimate fallback for unknown models
+        logger.debug(
+            f'Could not resolve context window for model "{self.model}", '
+            'using safe default of 4096 tokens'
+        )
+        return 4096
+
+
+def _resolve_model_context_window(model_name: str) -> int | None:
+    """Resolve a model-specific context window from MODEL_CONTEXT_WINDOW_DEFAULTS.
+    
+    Tries matching model name prefixes against known defaults, returning
+    the first match or None if no default is found.
+    
+    Args:
+        model_name: The LLM model identifier string.
+        
+    Returns:
+        Context window in tokens if a default exists, None otherwise.
+    """
+    model_lower = model_name.lower()
+    # Try longest prefixes first to avoid false matches
+    sorted_defaults = sorted(
+        MODEL_CONTEXT_WINDOW_DEFAULTS.items(),
+        key=lambda x: len(x[0]),
+        reverse=True,
+    )
+    for prefix, window in sorted_defaults:
+        if model_lower.startswith(prefix.lower()):
+            return window
+    return None

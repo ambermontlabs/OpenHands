@@ -37,6 +37,23 @@ def get_token_usage_for_event(event: Event, metrics: Metrics) -> TokenUsage | No
     return None
 
 
+def get_token_usage_with_default(event: Event, metrics: Metrics) -> TokenUsage:
+    """Return a TokenUsage for the given event, falling back to model-aware defaults.
+    
+    When no specific token usage record is found for this event, returns a default
+    TokenUsage that uses model-specific context window defaults instead of showing 0%.
+    """
+    usage = get_token_usage_for_event(event, metrics)
+    if usage is not None:
+        return usage
+    
+    # Return a synthetic TokenUsage with model-aware defaults
+    return TokenUsage(
+        model=metrics.model_name,
+        context_window=metrics.get_context_window(),
+    )
+
+
 def get_token_usage_for_event_id(
     events: list[Event], event_id: int, metrics: Metrics
 ) -> TokenUsage | None:

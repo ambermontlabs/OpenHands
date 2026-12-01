@@ -210,6 +210,11 @@ class Runtime(FileEditRuntimeMixin):
         self.git_provider_tokens = git_provider_tokens
         self.runtime_status = None
 
+        # Track whether we've already been closed to make close() idempotent.
+        # This prevents atexit from double-closing on process shutdown and avoids
+        # double-close bugs if the runtime is manually closed multiple times.
+        self._closed = False
+
         # Initialize security analyzer
         self.security_analyzer = None
         if self.config.security.security_analyzer:
@@ -240,8 +245,12 @@ class Runtime(FileEditRuntimeMixin):
     def close(self) -> None:
         """This should only be called by conversation manager or closing the session.
         If called for instance by error handling, it could prevent recovery.
+
+        This method is idempotent - calling it multiple times has no additional effect.
         """
-        pass
+        if self._closed:
+            return
+        self._closed = True
 
     @classmethod
     async def delete(cls, conversation_id: str) -> None:

@@ -284,8 +284,11 @@ class EventStream(EventStore):
             except Exception as e:
                 logger.error(
                     f'Error in event callback {callback_id} for subscriber {subscriber_id}: {str(e)}',
+                    exc_info=True,
                 )
-                # Re-raise in the main thread so the error is not swallowed
+                # Re-raise in the queue loop thread so it's not silently swallowed.
+                # The queue loop will crash on this exception, which is intentional -
+                # silent failures in event callbacks are worse than a restart.
                 raise e
 
         return _handle_callback_error

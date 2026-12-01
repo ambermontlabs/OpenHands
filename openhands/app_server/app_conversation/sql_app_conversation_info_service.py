@@ -504,10 +504,15 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         self,
         stored: StoredConversationMetadata,
         sub_conversation_ids: list[UUID] | None = None,
-    ) -> AppConversationInfo:
-        # V1 conversations should always have a sandbox_id
+    ) -> AppConversationInfo | None:
+        """Convert stored metadata to AppConversationInfo.
+
+        V1 conversations should always have a sandbox_id, but pre-V1 records may not.
+        Return None for records without sandbox_id rather than crashing.
+        """
         sandbox_id = stored.sandbox_id
-        assert sandbox_id is not None
+        if sandbox_id is None:
+            return None
 
         # Rebuild token usage
         token_usage = TokenUsage(

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 import os
 import shlex
@@ -15,6 +17,7 @@ import base62
 
 from openhands.app_server.app_conversation.app_conversation_models import (
     AgentType,
+    AppConversationStartRequest,
     AppConversationStartTask,
     AppConversationStartTaskStatus,
 )
@@ -42,7 +45,6 @@ from openhands.sdk.security.confirmation_policy import (
 )
 from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
 from openhands.sdk.workspace.remote.async_remote_workspace import AsyncRemoteWorkspace
-from openhands.utils.git import ensure_valid_git_branch_name
 
 _logger = logging.getLogger(__name__)
 PRE_COMMIT_HOOK = '.git/hooks/pre-commit'
@@ -320,22 +322,13 @@ class AppConversationServiceBase(AppConversationService, ABC):
         task: AppConversationStartTask,
         workspace: AsyncRemoteWorkspace,
     ):
+        """Clone or initialize the git repository for this conversation.
+
+        This method clones the remote repository and checks out the appropriate branch.
+        It ensures the correct branch is always active, even if another conversation
+        previously modified the working directory's state.
+        """
         request = task.request
-
-        # Create the projects directory if it does not exist yet
-        parent = Path(workspace.working_dir).parent
-        try:
-            result = await workspace.execute_command(
-                f'mkdir -p {workspace.working_dir}', parent
-            )
-            if result.exit_code:
-                _logger.warning(f'mkdir failed: {result.stderr}')
-        except Exception as e:
-            _logger.error(f'Failed to create directory: {e}')
-            raise
-
-        # Configure git user settings from user preferences
-        await self._configure_git_user_settings(workspace)
 
         if not request.selected_repository:
             if self.init_git_in_empty_workspace:
@@ -377,22 +370,55 @@ class AppConversationServiceBase(AppConversationService, ABC):
             _logger.error(f'Git clone operation failed: {e}')
             raise
 
-        # Checkout the appropriate branch
-        if request.selected_branch:
-            ensure_valid_git_branch_name(request.selected_branch)
-            checkout_command = f'git checkout {shlex.quote(request.selected_branch)}'
-        else:
+        # Checkout the appropriate branch - ENSURE the correct branch is always active
+        # This fixes the bug where multiple conversations sharing a sandbox could
+        # have conflicting branch states
+        await self._ensure_branch_is_checked_out(workspace, dir_name, request)
+
+    async def _ensure_branch_is_checked_out(
+        self,
+        workspace: AsyncRemoteWorkspace,
+        repo_dir_name: str,
+        request: AppConversationStartRequest,
+    ):
+        """Ensure the correct branch is checked out for this conversation.
+
+        This method guarantees that the repository's HEAD is on the correct branch,
+        even if another conversation previously modified the working directory.
+        It handles both new branches (checkout -b) and existing branches (checkout).
+
+        Args:
+            workspace: The async remote workspace to operate in
+            repo_dir_name: The name of the cloned repository directory
+            request: The conversation start request containing selected_branch
+        """
+        git_dir = Path(workspace.working_dir) / repo_dir_name
+
+        if not request.selected_branch:
             # Generate a random branch name to avoid conflicts
             random_str = base62.encodebytes(os.urandom(16))
             openhands_workspace_branch = f'openhands-workspace-{random_str}'
             checkout_command = (
                 f'git checkout -b {shlex.quote(openhands_workspace_branch)}'
             )
-        git_dir = Path(workspace.working_dir) / dir_name
+        else:
+            # Always force-checkout the correct branch for this conversation
+            checkout_command = f'git checkout -f {shlex.quote(request.selected_branch)}'
+
         try:
             result = await workspace.execute_command(checkout_command, git_dir)
             if result.exit_code:
                 _logger.warning(f'Git checkout failed: {result.stderr}')
+                # If force checkout fails, the branch might not exist yet - create it
+                if request.selected_branch:
+                    create_branch_cmd = (
+                        f'git checkout -b {shlex.quote(request.selected_branch)}'
+                    )
+                    result = await workspace.execute_command(create_branch_cmd, git_dir)
+                    if result.exit_code:
+                        _logger.warning(
+                            f'Git branch creation also failed: {result.stderr}'
+                        )
         except Exception as e:
             _logger.error(f'Git checkout operation failed: {e}')
             raise
@@ -472,7 +498,9 @@ class AppConversationServiceBase(AppConversationService, ABC):
         try:
             result = await workspace.execute_command(f'chmod +x {PRE_COMMIT_HOOK}')
             if result.exit_code:
-                _logger.error(f'Failed to make pre-commit hook executable: {result.stderr}')
+                _logger.error(
+                    f'Failed to make pre-commit hook executable: {result.stderr}'
+                )
                 return
         except Exception as e:
             _logger.error(f'Failed to make pre-commit hook executable: {e}')

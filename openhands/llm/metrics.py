@@ -7,8 +7,44 @@
 # Tag: Legacy-V0
 import copy
 import time
+from typing import Any
 
 from pydantic import BaseModel, Field
+
+
+def _resolve_model_context_window(model_name: str) -> int | None:
+    """Resolve a model-specific context window from MODEL_CONTEXT_WINDOW_DEFAULTS.
+    
+    Tries matching model name prefixes against known defaults, returning
+    the first match or None if no default is found.
+    
+    Args:
+        model_name: The LLM model identifier string.
+        
+    Returns:
+        Context window in tokens if a default exists, None otherwise.
+    """
+    try:
+        from openhands.core.config.llm_config import (
+            MODEL_CONTEXT_WINDOW_DEFAULTS,
+        )
+    except ImportError:
+        return None
+    
+    if not MODEL_CONTEXT_WINDOW_DEFAULTS:
+        return None
+        
+    model_lower = model_name.lower()
+    # Try longest prefixes first to avoid false matches
+    sorted_defaults = sorted(
+        MODEL_CONTEXT_WINDOW_DEFAULTS.items(),
+        key=lambda x: len(x[0]),
+        reverse=True,
+    )
+    for prefix, window in sorted_defaults:
+        if model_lower.startswith(prefix.lower()):
+            return window
+    return None
 
 
 class Cost(BaseModel):
@@ -50,6 +86,27 @@ class TokenUsage(BaseModel):
             response_id=self.response_id,
         )
 
+    def get_context_window_or_default(self, default: int = 4096) -> int:
+        """Return the effective context window, falling back to a safe default.
+        
+        When context_window is 0 (unset/unresolved), returns the provided default
+        instead so callers don't divide by zero or show misleading '0%' values.
+        
+        Args:
+            default: The fallback value when context_window is unset. Defaults to 4096.
+            
+        Returns:
+            The effective context window in tokens (minimum of the stored value or default).
+        """
+        if self.context_window <= 0:
+            return max(default, 1024)
+        return self.context_window
+
+    @property
+    def has_known_context_window(self) -> bool:
+        """Whether this TokenUsage has a non-zero context_window set."""
+        return self.context_window > 0
+
 
 class Metrics:
     """Metrics class can record various metrics during running and evaluation.
@@ -66,6 +123,11 @@ class Metrics:
         self._costs: list[Cost] = []
         self._response_latencies: list[ResponseLatency] = []
         self.model_name = model_name
+        
+        # Initialize with model-specific context window if available
+        resolved_window = _resolve_model_context_window(model_name)
+        initial_context_window = resolved_window if resolved_window else 0
+        
         self._token_usages: list[TokenUsage] = []
         self._accumulated_token_usage: TokenUsage = TokenUsage(
             model=model_name,
@@ -73,7 +135,7 @@ class Metrics:
             completion_tokens=0,
             cache_read_tokens=0,
             cache_write_tokens=0,
-            context_window=0,
+            context_window=initial_context_window,
             response_id='',
         )
 
@@ -123,16 +185,33 @@ class Metrics:
     def accumulated_token_usage(self) -> TokenUsage:
         """Get the accumulated token usage, initializing it if it doesn't exist."""
         if not hasattr(self, '_accumulated_token_usage'):
+            # Use model-specific context window if available
+            resolved_window = _resolve_model_context_window(self.model_name)
+            initial_context_window = resolved_window if resolved_window else 0
             self._accumulated_token_usage = TokenUsage(
                 model=self.model_name,
                 prompt_tokens=0,
                 completion_tokens=0,
                 cache_read_tokens=0,
                 cache_write_tokens=0,
-                context_window=0,
+                context_window=initial_context_window,
                 response_id='',
             )
         return self._accumulated_token_usage
+
+    def get_context_window(self, default: int = 4096) -> int:
+        """Get the effective context window from accumulated token usage.
+        
+        When context_window is 0 (unset/unresolved), returns a model-aware default
+        instead so callers don't divide by zero or show misleading '0%' values.
+        
+        Args:
+            default: The fallback value when context_window is unset. Defaults to 4096.
+            
+        Returns:
+            The effective context window in tokens (minimum of the stored value or default).
+        """
+        return self.accumulated_token_usage.get_context_window_or_default(default)
 
     def add_cost(self, value: float) -> None:
         if value < 0:
