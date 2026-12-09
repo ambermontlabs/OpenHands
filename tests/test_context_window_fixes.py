@@ -8,9 +8,10 @@ These tests verify that:
 5. The Agent Server serializes context_window properly through the API
 """
 
+import pytest
 from openhands.core.config.llm_config import (
-    MODEL_CONTEXT_WINDOW_DEFAULTS,
     LLMConfig,
+    MODEL_CONTEXT_WINDOW_DEFAULTS,
     _resolve_model_context_window,
 )
 from openhands.llm.metrics import Metrics, TokenUsage

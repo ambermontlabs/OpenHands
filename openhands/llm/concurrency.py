@@ -28,8 +28,8 @@ Usage::
 from __future__ import annotations
 
 import asyncio
-import threading
 import time
+import threading
 from collections import defaultdict
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
@@ -62,11 +62,11 @@ class ConcurrencyMetrics:
     def snapshot(self) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of metrics."""
         return {
-            'queue_depth': self.queue_depth,
-            'avg_wait_ms': round(self.avg_wait_ms, 2),
-            'total_waited_ms': round(self.total_waited_ms, 2),
-            'wait_count': self.wait_count,
-            'max_queue_depth_seen': self.max_queue_depth_seen,
+            "queue_depth": self.queue_depth,
+            "avg_wait_ms": round(self.avg_wait_ms, 2),
+            "total_waited_ms": round(self.total_waited_ms, 2),
+            "wait_count": self.wait_count,
+            "max_queue_depth_seen": self.max_queue_depth_seen,
         }
 
 
@@ -111,7 +111,9 @@ class LLMLimiter:
         if cls._instance is None:
             with cls._lock:
                 if cls._instance is None:
-                    cls._instance = LLMLimiter(max_concurrent=5, default_timeout=60)
+                    cls._instance = LLMLimiter(
+                        max_concurrent=5, default_timeout=60
+                    )
         return cls._instance
 
     @classmethod
@@ -163,7 +165,7 @@ class LLMLimiter:
     # ------------------------------------------------------------------
 
     @asynccontextmanager
-    async def acquire(self, service_id: str = 'default') -> Any:
+    async def acquire(self, service_id: str = "default") -> Any:
         """Acquire a concurrency slot in an async context.
 
         Usage::
@@ -192,7 +194,9 @@ class LLMLimiter:
         if metrics.queue_depth > metrics.max_queue_depth_seen:
             metrics.max_queue_depth_seen = metrics.queue_depth
 
-        timeout_val = self.default_timeout if self.default_timeout is not None else None
+        timeout_val = (
+            self.default_timeout if self.default_timeout is not None else None
+        )
 
         try:
             if timeout_val is not None:
@@ -205,8 +209,8 @@ class LLMLimiter:
             metrics.queue_depth -= 1
             raise TimeoutError(
                 f"LLM request for service '{service_id}' timed out after "
-                f'{wait_ms:.0f}ms waiting for a concurrency slot. Consider '
-                f'increasing max_concurrent or default_timeout.'
+                f"{wait_ms:.0f}ms waiting for a concurrency slot. Consider "
+                f"increasing max_concurrent or default_timeout."
             )
 
         try:
@@ -216,9 +220,9 @@ class LLMLimiter:
             metrics.queue_depth -= 1
 
             yield {
-                'service_id': service_id,
-                'wait_ms': round(wait_ms, 2),
-                'max_concurrent': self.max_concurrent,
+                "service_id": service_id,
+                "wait_ms": round(wait_ms, 2),
+                "max_concurrent": self.max_concurrent,
             }
         finally:
             sema.release()
@@ -228,7 +232,7 @@ class LLMLimiter:
     # ------------------------------------------------------------------
 
     @contextmanager
-    def acquire_sync(self, service_id: str = 'default') -> Any:
+    def acquire_sync(self, service_id: str = "default") -> Any:
         """Acquire a concurrency slot in a sync context.
 
         Runs the async semaphore acquisition inside run_until_complete so the
@@ -276,8 +280,8 @@ class LLMLimiter:
                 metrics.queue_depth -= 1
                 raise TimeoutError(
                     f"LLM request for service '{service_id}' timed out after "
-                    f'{wait_ms:.0f}ms waiting for a concurrency slot. Consider '
-                    f'increasing max_concurrent or default_timeout.'
+                    f"{wait_ms:.0f}ms waiting for a concurrency slot. Consider "
+                    f"increasing max_concurrent or default_timeout."
                 )
 
             try:
@@ -287,9 +291,9 @@ class LLMLimiter:
                 metrics.queue_depth -= 1
 
                 yield {
-                    'service_id': service_id,
-                    'wait_ms': round(wait_ms, 2),
-                    'max_concurrent': self.max_concurrent,
+                    "service_id": service_id,
+                    "wait_ms": round(wait_ms, 2),
+                    "max_concurrent": self.max_concurrent,
                 }
             finally:
                 sema.release()
@@ -315,9 +319,9 @@ class LLMLimiter:
             if m is not None:
                 return {service_id: m.snapshot()}
             return {}
-        result = {'aggregate': self._aggregate.snapshot(), 'services': {}}
+        result = {"aggregate": self._aggregate.snapshot(), "services": {}}
         for sid, metrics in self._service_metrics.items():
-            result['services'][sid] = metrics.snapshot()
+            result["services"][sid] = metrics.snapshot()
         return result
 
     def reset_metrics(self, service_id: str | None = None) -> None:
@@ -338,13 +342,12 @@ class LLMLimiter:
 # Convenience helpers
 # ------------------------------------------------------------------
 
-
 async def bounded_call(
     coro_func,
     *args: Any,
     max_concurrent: int = 5,
     default_timeout: int | None = 60,
-    service_id: str = 'default',
+    service_id: str = "default",
     **kwargs: Any,
 ) -> Any:
     """Execute a coroutine through the concurrency limiter.

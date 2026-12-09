@@ -62,7 +62,7 @@ class AgentLimitReachedError(AgentError):
 
 class AgentIterationLimitExceededError(AgentLimitReachedError):
     """Exception raised when the agent exceeds the maximum iteration count.
-
+    
     This is a structured exception that replaces string-based error detection,
     making error handling more robust and locale-independent.
     """
@@ -85,7 +85,7 @@ class AgentIterationLimitExceededError(AgentLimitReachedError):
 
 class AgentBudgetLimitExceededError(AgentLimitReachedError):
     """Exception raised when the agent exceeds the maximum budget.
-
+    
     This is a structured exception that replaces string-based error detection,
     making error handling more robust and locale-independent.
     """

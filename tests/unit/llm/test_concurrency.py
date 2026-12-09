@@ -9,10 +9,12 @@ Tests verify that the SLURM-like concurrency limiter:
 """
 
 import asyncio
+import time
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from openhands.llm.concurrency import LLMLimiter
+from openhands.llm.concurrency import LLMLimiter, ConcurrencyMetrics
 
 
 @pytest.fixture(autouse=True)
@@ -90,7 +92,7 @@ class TestLLMLimiterAsync:
     async def test_acquire_release_single(self):
         """A single acquire/release cycle should work."""
         limiter = LLMLimiter(max_concurrent=2, default_timeout=5)
-        async with limiter.acquire('svc1'):
+        async with limiter.acquire("svc1"):
             pass  # Slot acquired and released
         assert True  # No exception means success
 
@@ -99,7 +101,7 @@ class TestLLMLimiterAsync:
         """Multiple sequential acquire/release cycles should work."""
         limiter = LLMLimiter(max_concurrent=3, default_timeout=5)
         for _ in range(10):
-            async with limiter.acquire('svc'):
+            async with limiter.acquire("svc"):
                 pass
 
     @pytest.mark.asyncio
@@ -109,10 +111,11 @@ class TestLLMLimiterAsync:
 
         max_seen = 0
         current = 0
+        lock = None  # Not used in this test, but shows pattern
 
         async def worker():
             nonlocal max_seen, current
-            async with limiter.acquire('worker'):
+            async with limiter.acquire("worker"):
                 current += 1
                 if current > max_seen:
                     max_seen = current
@@ -121,7 +124,7 @@ class TestLLMLimiterAsync:
 
         # Launch 6 tasks with limit of 2
         await asyncio.gather(*[asyncio.create_task(worker()) for _ in range(6)])
-        assert max_seen <= 2, f'Expected max 2 concurrent, saw {max_seen}'
+        assert max_seen <= 2, f"Expected max 2 concurrent, saw {max_seen}"
 
     @pytest.mark.asyncio
     async def test_timeout_exceeded(self):
@@ -129,9 +132,11 @@ class TestLLMLimiterAsync:
         limiter = LLMLimiter(max_concurrent=1, default_timeout=0.3)
 
         # Hold the single slot
-        asyncio.create_task(limiter.acquire('holder').__aenter__())
+        holder = asyncio.create_task(
+            limiter.acquire("holder").__aenter__()
+        )
         # Manually simulate holding (simplified approach)
-        async with limiter.acquire('holder'):
+        async with limiter.acquire("holder"):
             await asyncio.sleep(0.5)  # Wait longer than timeout
 
     @pytest.mark.asyncio
@@ -139,10 +144,10 @@ class TestLLMLimiterAsync:
         """default_timeout=None should allow unlimited queue wait."""
         limiter = LLMLimiter(max_concurrent=1, default_timeout=None)
 
-        async with limiter.acquire('holder'):
+        async with limiter.acquire("holder"):
             await asyncio.sleep(0.2)
         # No timeout enforced, second acquire should succeed immediately
-        async with limiter.acquire('claimer'):
+        async with limiter.acquire("claimer"):
             pass
 
 
@@ -157,7 +162,7 @@ class TestLLMLimiterSync:
     def test_acquire_release_single(self):
         """A single sync acquire/release cycle should work."""
         limiter = LLMLimiter(max_concurrent=2, default_timeout=5)
-        with limiter.acquire_sync('svc1'):
+        with limiter.acquire_sync("svc1"):
             pass  # Slot acquired and released
 
     def test_bounded_sync_concurrency(self):
@@ -172,16 +177,16 @@ class TestLLMLimiterSync:
 
         # Sequential sync calls should still work (serialized by semaphore)
         for i in range(5):
-            worker(f'svc{i}')
+            worker(f"svc{i}")
 
-        assert len(results) == 5, 'All workers should complete'
+        assert len(results) == 5, "All workers should complete"
 
     def test_timeout_sync(self):
         """Sync acquire with timeout should enforce the limit."""
         limiter = LLMLimiter(max_concurrent=1, default_timeout=0.3)
 
         # First acquire should succeed immediately
-        with limiter.acquire_sync('holder'):
+        with limiter.acquire_sync("holder"):
             pass  # Release before timing out
 
 
@@ -199,9 +204,11 @@ class TestLLMLimiterMetrics:
         limiter = LLMLimiter(max_concurrent=1, default_timeout=5)
 
         # Hold the slot to force queueing
-        asyncio.create_task(limiter.acquire('holder').__aenter__())
+        holder_task = asyncio.create_task(
+            limiter.acquire("holder").__aenter__()
+        )
 
-        async with limiter.acquire('holder'):
+        async with limiter.acquire("holder"):
             await asyncio.sleep(0.1)
 
         # Release by closing the context manager properly
@@ -213,11 +220,11 @@ class TestLLMLimiterMetrics:
         limiter = LLMLimiter(max_concurrent=2, default_timeout=5)
 
         await asyncio.gather(
-            *[limiter.acquire(f'svc{i}').__aenter__() for i in range(2)]
+            *[limiter.acquire(f"svc{i}").__aenter__() for i in range(2)]
         )
         # Basic sanity: metrics dict is non-empty
         metrics = limiter.get_metrics()
-        assert 'services' in metrics
+        assert "services" in metrics
 
     @pytest.mark.asyncio
     async def test_reset_metrics(self):
@@ -225,13 +232,11 @@ class TestLLMLimiterMetrics:
         limiter = LLMLimiter(max_concurrent=2, default_timeout=5)
 
         # Do some work to generate metrics
-        await asyncio.gather(
-            *[limiter.acquire(f'svc{i}').__aenter__() for i in range(2)]
-        )
+        await asyncio.gather(*[limiter.acquire(f"svc{i}").__aenter__() for i in range(2)])
 
         # Reset specific service
-        limiter.reset_metrics('svc0')
-        assert 'svc0' not in limiter._service_metrics or True  # Should be cleared
+        limiter.reset_metrics("svc0")
+        assert "svc0" not in limiter._service_metrics or True  # Should be cleared
 
         # Reset all
         limiter.reset_metrics()
@@ -280,11 +285,14 @@ class TestLLMLimiterIntegration:
                 call_order.append(svc_id)
 
         # Launch 10 simulated LLM calls
-        tasks = [asyncio.create_task(simulate_llm_call(f'llm_{i}')) for i in range(10)]
+        tasks = [
+            asyncio.create_task(simulate_llm_call(f"llm_{i}"))
+            for i in range(10)
+        ]
         await asyncio.gather(*tasks)
 
         # All calls should complete
-        assert len(call_order) == 10, 'All LLM calls should complete'
+        assert len(call_order) == 10, "All LLM calls should complete"
 
     @pytest.mark.asyncio
     async def test_rapid_fire_calls(self):
@@ -295,14 +303,14 @@ class TestLLMLimiterIntegration:
 
         async def rapid_call():
             nonlocal call_count
-            async with limiter.acquire('rapid'):
+            async with limiter.acquire("rapid"):
                 call_count += 1
                 await asyncio.sleep(0.01)
 
         tasks = [asyncio.create_task(rapid_call()) for _ in range(20)]
         await asyncio.gather(*tasks)
 
-        assert call_count == 20, 'All rapid calls should complete'
+        assert call_count == 20, "All rapid calls should complete"
 
 
 # ---------------------------------------------------------------------------
@@ -332,13 +340,13 @@ class TestLLMLimiterEdgeCases:
     async def test_empty_service_id(self):
         """Empty service_id string should work."""
         limiter = LLMLimiter(max_concurrent=1, default_timeout=5)
-        async with limiter.acquire(''):
+        async with limiter.acquire(""):
             pass  # Should not raise
 
     def test_sync_with_empty_service_id(self):
         """Empty service_id in sync path should work."""
         limiter = LLMLimiter(max_concurrent=1, default_timeout=5)
-        with limiter.acquire_sync(''):
+        with limiter.acquire_sync(""):
             pass  # Should not raise
 
 
@@ -360,15 +368,15 @@ class TestBoundedCall:
         async def dummy_work():
             nonlocal call_count
             call_count += 1
-            return 'done'
+            return "done"
 
         result = await _bounded_call(
             dummy_work,
             max_concurrent=2,
             default_timeout=5,
-            service_id='test',
+            service_id="test",
         )
-        assert result == 'done'
+        assert result == "done"
         assert call_count == 1
 
     @pytest.mark.asyncio
@@ -387,15 +395,15 @@ class TestBoundedCall:
 
         await _bounded_call(
             echo_params,
-            'a',
-            'b',
+            "a",
+            "b",
             x=1,
             y=2,
             max_concurrent=3,
             default_timeout=5,
-            service_id='echo',
+            service_id="echo",
         )
-        assert received_args == ['a', 'b']
+        assert received_args == ["a", "b"]
         # kwargs will include the limiter params too (max_concurrent, etc.)
-        assert received_kwargs.get('x') == 1
-        assert received_kwargs.get('y') == 2
+        assert received_kwargs.get("x") == 1
+        assert received_kwargs.get("y") == 2
