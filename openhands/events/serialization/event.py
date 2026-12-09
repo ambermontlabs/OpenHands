@@ -11,7 +11,9 @@ from openhands.events.serialization.observation import observation_from_dict
 from openhands.events.serialization.utils import remove_fields
 from openhands.events.tool import ToolCallMetadata
 from openhands.llm.metrics import Cost, Metrics, ResponseLatency, TokenUsage
-from openhands.llm.metrics import _resolve_model_context_window as _resolve_model_context_window
+from openhands.llm.metrics import (
+    _resolve_model_context_window as _resolve_model_context_window,
+)
 
 # TODO: move `content` into `extras`
 TOP_KEYS = [
@@ -85,9 +87,7 @@ def event_from_dict(data: dict[str, Any]) -> 'Event':
                     # Set accumulated token usage if available, preserving context_window
                     if 'accumulated_token_usage' in value:
                         accum_data = value.get('accumulated_token_usage', {})
-                        metrics._accumulated_token_usage = TokenUsage(
-                            **accum_data
-                        )
+                        metrics._accumulated_token_usage = TokenUsage(**accum_data)
                         # If deserialized context_window is 0 or missing, set model-aware default
                         if not metrics._accumulated_token_usage.has_known_context_window:
                             resolved = _resolve_model_context_window(metrics.model_name)

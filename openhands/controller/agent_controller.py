@@ -244,22 +244,23 @@ class AgentController:
                         f'[Security Analyzer: {self.security_analyzer.__class__}] Override security risk for action {action}: {action.security_risk}'
                     )
             except Exception as e:
-                error_type = type(e).__name__
+                type(e).__name__
                 self._security_failure_count += 1
-                
+
                 logger.warning(
                     f'Security analysis failed (attempt {self._security_failure_count}): '
                     f'action={action}, error={e}'
                 )
-                
+
                 # Log a more detailed warning for security failures to aid debugging
                 if hasattr(e, '__traceback__'):
                     import traceback
+
                     logger.warning(
                         f'Security analyzer error traceback: '
                         f'{"".join(traceback.format_exception(type(e), e, e.__traceback__))}'
                     )
-                
+
                 # Alert operator if security failures exceed threshold
                 if (
                     self._security_failure_count >= self._security_failure_threshold
@@ -272,9 +273,9 @@ class AgentController:
                     self.status_callback(
                         'error',
                         RuntimeStatus.ERROR,
-                        f'Security analysis failures exceeded threshold: {self._security_failure_count} failures'
+                        f'Security analysis failures exceeded threshold: {self._security_failure_count} failures',
                     )
-                
+
                 if hasattr(action, 'security_risk'):
                     action.security_risk = ActionSecurityRisk.UNKNOWN
         else:
@@ -525,11 +526,11 @@ class AgentController:
             fut = asyncio.run_coroutine_threadsafe(coroutine, loop)
             return fut.result()
         except concurrent.futures.CancelledError:
-            logger.warning("Coroutine cancelled while running in running loop")
+            logger.warning('Coroutine cancelled while running in running loop')
             return None
         except Exception as exc:
             logger.error(
-                f"Exception while running async coroutine from background thread: {exc}"
+                f'Exception while running async coroutine from background thread: {exc}'
             )
             raise
 
@@ -542,17 +543,14 @@ class AgentController:
         # If we have a delegate that is not finished or errored, forward events to it
         if self.delegate is not None:
             delegate_state = self.delegate.get_agent_state()
-            
+
             # Check for structured limit-exceeded exceptions instead of fragile string matching
             delegate_last_error = self.delegate.state.last_error
-            is_delegate_limit_error = (
-                delegate_last_error
-                and (
-                    'AgentIterationLimitExceededError' in delegate_last_error
-                    or 'AgentBudgetLimitExceededError' in delegate_last_error
-                )
+            is_delegate_limit_error = delegate_last_error and (
+                'AgentIterationLimitExceededError' in delegate_last_error
+                or 'AgentBudgetLimitExceededError' in delegate_last_error
             )
-            
+
             if (
                 delegate_state
                 not in (
@@ -1036,6 +1034,8 @@ class AgentController:
                     or 'please reduce the length of' in error_str
                     or 'the request exceeds the available context size' in error_str
                     or 'context length exceeded' in error_str
+                    # "input length (266112 tokens) exceeds the model's maximum context length"
+                    or ('input length' in error_str and 'exceeds' in error_str)
                     # For OpenRouter context window errors
                     or (
                         'sambanovaexception' in error_str

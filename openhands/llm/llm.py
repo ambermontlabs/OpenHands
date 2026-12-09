@@ -231,6 +231,11 @@ class LLM(RetryMixin, DebugMixin):
         if self.config.completion_kwargs is not None:
             kwargs.update(self.config.completion_kwargs)
 
+        # Ensure max_input_tokens is always injected with the clamped value.
+        # Runs AFTER completion_kwargs update so it overrides any untrusted override.
+        if self.config.max_input_tokens is not None:
+            kwargs['max_input_tokens'] = self.config.max_input_tokens
+
         self._completion = partial(
             litellm_completion,
             model=self.config.model,
@@ -378,7 +383,9 @@ class LLM(RetryMixin, DebugMixin):
                 if _limiter_configured:
                     limiter = _get_llm_limiter()
                     with limiter.acquire_sync(service_id=_service_id):
-                        resp: ModelResponse = self._completion_unwrapped(*args, **kwargs)
+                        resp: ModelResponse = self._completion_unwrapped(
+                            *args, **kwargs
+                        )
                 else:
                     resp: ModelResponse = self._completion_unwrapped(*args, **kwargs)
 
@@ -554,6 +561,37 @@ class LLM(RetryMixin, DebugMixin):
             and isinstance(self.model_info['max_input_tokens'], int)
         ):
             self.config.max_input_tokens = self.model_info['max_input_tokens']
+
+        # Clamp max_input_tokens to the model's actual limit if an explicit
+        # override exceeds it (prevents "input length exceeds model context" errors).
+        # Prefer litellm/model_info['max_input_tokens']; fall back to MODEL_CONTEXT_WINDOW_DEFAULTS.
+        # If neither is available, use a conservative ceiling (~256K) to prevent dangerously large overrides.
+        if self.config.max_input_tokens is not None:
+            effective_max: int | None = None
+            # Source 1: litellm/model_info['max_input_tokens'] (authoritative).
+            if (
+                self.model_info is not None
+                and 'max_input_tokens' in self.model_info
+                and isinstance(self.model_info['max_input_tokens'], int)
+                and self.model_info['max_input_tokens'] > 0
+            ):
+                effective_max = self.model_info['max_input_tokens']
+            # Source 2: _resolve_model_context_window(model_name).
+            if effective_max is None:
+                resolved = _resolve_model_context_window(self.config.model)
+                if resolved is not None:
+                    effective_max = resolved
+            # Conservative ceiling (256K) for unknown models; clamps any override 
+            # exceeding this limit to prevent "input length exceeds model context" errors.
+            if effective_max is None:
+                effective_max = 256000
+            # Clamp whenever we have a valid ceiling.
+            if self.config.max_input_tokens > effective_max:
+                logger.info(
+                    f'Clamped max_input_tokens to {effective_max} '
+                    f'(was {self.config.max_input_tokens}).'
+                )
+                self.config.max_input_tokens = effective_max
 
         # Set max_output_tokens from model info if not explicitly set
         if self.config.max_output_tokens is None:

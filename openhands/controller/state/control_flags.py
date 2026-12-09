@@ -15,6 +15,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
+from openhands.core.exceptions import (
+    AgentBudgetLimitExceededError,
+    AgentIterationLimitExceededError,
+)
+
 T = TypeVar(
     'T', int, float
 )  # Type for the value (int for iterations, float for budget)

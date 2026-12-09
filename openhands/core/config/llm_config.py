@@ -31,7 +31,7 @@ MODEL_CONTEXT_WINDOW_DEFAULTS: dict[str, int] = {
     'claude-3-opus': 200000,
     'claude-3-haiku': 200000,
     'claude-2': 100000,
-    # Google models
+    # Google models (Gemini)
     'gemini-2.5-pro': 256000,
     'gemini-2.0-flash': 1048576,
     'gemini-1.5-pro': 1048576,
@@ -219,7 +219,7 @@ class LLMConfig(BaseModel):
         """Post-initialization hook to assign OpenRouter-related variables to environment variables.
 
         This ensures that these values are accessible to litellm at runtime.
-        
+
         Additionally, resolves max_input_tokens when not explicitly set by using
         MODEL_CONTEXT_WINDOW_DEFAULTS as a fallback based on the model name.
         """
@@ -251,6 +251,9 @@ class LLMConfig(BaseModel):
 
         # Resolve max_input_tokens from model-specific defaults if not set.
         # This makes max_input_tokens actually functional instead of "unused".
+        # Note: explicit overrides that exceed the model's limit are clamped at
+        # LLM init_model_info() time (downstream), where we also have access to
+        # litellm model_info which may provide a more authoritative limit.
         if self.max_input_tokens is None:
             resolved = _resolve_model_context_window(self.model)
             if resolved:
@@ -261,10 +264,10 @@ class LLMConfig(BaseModel):
 
     def get_context_window(self) -> int:
         """Get the effective context window in tokens.
-        
+
         Returns the max_input_tokens value if set, otherwise falls back to
         MODEL_CONTEXT_WINDOW_DEFAULTS based on model name prefix.
-        
+
         Returns:
             The effective context window size in tokens (minimum 1024).
         """
@@ -283,13 +286,13 @@ class LLMConfig(BaseModel):
 
 def _resolve_model_context_window(model_name: str) -> int | None:
     """Resolve a model-specific context window from MODEL_CONTEXT_WINDOW_DEFAULTS.
-    
+
     Tries matching model name prefixes against known defaults, returning
     the first match or None if no default is found.
-    
+
     Args:
         model_name: The LLM model identifier string.
-        
+
     Returns:
         Context window in tokens if a default exists, None otherwise.
     """
